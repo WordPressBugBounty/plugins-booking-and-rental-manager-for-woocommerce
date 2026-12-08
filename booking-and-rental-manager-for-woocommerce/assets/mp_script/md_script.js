@@ -337,7 +337,9 @@ jQuery('body').on('focusin', '.pickup_date', function(e) {
             let dateText = $this.attr('title');
 
             if (dateText) {
-                $this.append(`<span class='date-label'>`+dateText+`</span>`);
+                // The cell title is a plain-text tooltip; add it as text so
+                // markup in a title attribute never becomes live DOM.
+                $this.append(jQuery('<span class="date-label"></span>').text(dateText));
             }
         }
     });
@@ -807,8 +809,8 @@ function rbfwSetMultipleItemsSummaryTime(date, timeValue) {
         return date;
     }
 
-    const timeParts = timeValue.split(':').map(Number);
-    date.setHours(timeParts[0] || 0, timeParts[1] || 0, 0, 0);
+    const minutes = rbfwTimeToMinutes(timeValue);
+    date.setHours(Math.floor(minutes / 60), minutes % 60, 0, 0);
 
     return date;
 }

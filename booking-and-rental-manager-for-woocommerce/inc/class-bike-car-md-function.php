@@ -192,7 +192,9 @@ if ( ! class_exists( 'RBFW_BikeCarMd_Function' ) ) {
             $rbfw_service_price = isset($_POST['rbfw_service_price']) ? floatval(sanitize_text_field(wp_unslash($_POST['rbfw_service_price']))) : 0;
             $rbfw_management_price = isset($_POST['rbfw_management_price'])?floatval(sanitize_text_field(wp_unslash($_POST['rbfw_management_price']))):0;
 
-            $rbfw_enable_time_slot = isset($_POST['rbfw_enable_time_slot'])?sanitize_text_field(wp_unslash($_POST['rbfw_enable_time_slot'])):'no';
+            $item_time_picker      = get_post_meta( $post_id, 'rbfw_enable_time_picker', true );
+            $posted_time_slot      = isset( $_POST['rbfw_enable_time_slot'] ) ? sanitize_text_field( wp_unslash( $_POST['rbfw_enable_time_slot'] ) ) : '';
+            $rbfw_enable_time_slot = ( 'yes' === $item_time_picker && 'no' !== $posted_time_slot ) ? 'yes' : 'no';
 
             /* Per-value variation surcharge for the live multi-day total. Priced
                against the booked duration units (months/weeks/days/hours) so a
@@ -412,7 +414,9 @@ if ( ! class_exists( 'RBFW_BikeCarMd_Function' ) ) {
             $rbfw_multi_item_price = isset($_POST['rbfw_duration_price'])?floatval(sanitize_text_field(wp_unslash($_POST['rbfw_duration_price']))):'';
             $rbfw_service_category_price = isset($_POST['rbfw_service_category_price'])?floatval(sanitize_text_field(wp_unslash($_POST['rbfw_service_category_price']))):'';
 
-            $rbfw_enable_time_slot = isset($_POST['rbfw_enable_time_slot'])?sanitize_text_field(wp_unslash($_POST['rbfw_enable_time_slot'])):'no';
+            $item_time_picker      = get_post_meta( $post_id, 'rbfw_enable_time_picker', true );
+            $posted_time_slot      = isset( $_POST['rbfw_enable_time_slot'] ) ? sanitize_text_field( wp_unslash( $_POST['rbfw_enable_time_slot'] ) ) : '';
+            $rbfw_enable_time_slot = ( 'yes' === $item_time_picker && 'no' !== $posted_time_slot ) ? 'yes' : 'no';
 
             $max_available_qty = rbfw_get_multi_items_available_qty($post_id, $start_date, $end_date,'',$pickup_datetime,$dropoff_datetime,$rbfw_enable_time_slot);
 
@@ -425,19 +429,26 @@ if ( ! class_exists( 'RBFW_BikeCarMd_Function' ) ) {
             $discount_arr    = rbfw_booking_discount( $post_id, $total_days, $rental_subtotal, 1 );
             $discount_amount = ! empty( $discount_arr ) ? (float) $discount_arr['discount_amount'] : 0;
 
-            /* Per-item rates for the chosen pick-up date (Seasonal Pricing), keyed like the
-               form's data-mi-key, so the form re-prices with what the cart will charge. */
+            /* Per-item rates for the chosen duration/pick-up date (MDS takes precedence
+               over Seasonal Pricing, then falls back to the item's base rate), keyed
+               like the form's data-mi-key, so the form re-prices with what the cart
+               will charge. */
             $mi_prices     = array();
             $stored_items  = get_post_meta( $post_id, 'multiple_items_info', true );
+            $mds_prices    = rbfw_mi_mds_prices( $post_id, $total_days );
             $season_prices = rbfw_mi_seasonal_prices( $post_id, $start_date );
             if ( is_array( $stored_items ) ) {
                 foreach ( $stored_items as $mi_key => $stored_item ) {
                     $item_name = isset( $stored_item['item_name'] ) ? (string) $stored_item['item_name'] : '';
                     foreach ( array( 'hourly', 'daily', 'weekly', 'monthly' ) as $type ) {
                         $key = $type . '_price';
-                        $mi_prices[ $mi_key ][ $type ] = isset( $season_prices[ $item_name ][ $key ] )
-                            ? $season_prices[ $item_name ][ $key ]
-                            : ( isset( $stored_item[ $key ] ) ? (float) $stored_item[ $key ] : 0 );
+                        if ( isset( $mds_prices[ $item_name ][ $key ] ) ) {
+                            $mi_prices[ $mi_key ][ $type ] = $mds_prices[ $item_name ][ $key ];
+                        } elseif ( isset( $season_prices[ $item_name ][ $key ] ) ) {
+                            $mi_prices[ $mi_key ][ $type ] = $season_prices[ $item_name ][ $key ];
+                        } else {
+                            $mi_prices[ $mi_key ][ $type ] = isset( $stored_item[ $key ] ) ? (float) $stored_item[ $key ] : 0;
+                        }
                     }
                 }
             }

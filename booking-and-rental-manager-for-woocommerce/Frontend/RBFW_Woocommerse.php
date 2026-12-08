@@ -529,6 +529,14 @@ if (!class_exists('RBFW_Woocommerce')) {
 
             // Parse the submitted booking the same way the cart build does.
             $values = $this->rbfw_add_cart_item_func( array(), $rbfw_id );
+            if ( is_wp_error( $values ) ) {
+                wc_add_notice( esc_html( $values->get_error_message() ), 'error' );
+                if ( wp_doing_ajax() ) {
+                    wc_print_notices();
+                    wp_die();
+                }
+                return false;
+            }
             if ( ! is_array( $values ) ) {
                 return $passed; // nonce missing / not a booking submit -> fail open
             }
@@ -597,12 +605,23 @@ if (!class_exists('RBFW_Woocommerce')) {
                actually booked (e.g. Single Day rows). A refused build is reported by the cart
                build itself. */
             $values = $this->rbfw_add_cart_item_func( array(), $rbfw_id );
+            if ( is_wp_error( $values ) ) {
+                wc_add_notice( esc_html( $values->get_error_message() ), 'error' );
+                return false;
+            }
             if ( ! is_array( $values ) ) {
                 return $passed;
             }
             // Resort lines carry no pickup point of their own: the posted choice is the one shown.
             // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce verified by the cart build above.
             $pickup_point = isset( $values['rbfw_pickup_point'] ) ? $values['rbfw_pickup_point'] : ( isset( $_POST['rbfw_pickup_point'] ) ? sanitize_text_field( wp_unslash( $_POST['rbfw_pickup_point'] ) ) : '' );
+            if ( function_exists( 'rbfw_validate_location_point' ) ) {
+                $pickup_point = rbfw_validate_location_point( $rbfw_id, $pickup_point, 'pickup' );
+                if ( is_wp_error( $pickup_point ) ) {
+                    wc_add_notice( esc_html( $pickup_point->get_error_message() ), 'error' );
+                    return false;
+                }
+            }
 
             $siblings = array();
             if ( function_exists( 'WC' ) && WC()->cart ) {
@@ -995,13 +1014,17 @@ if (!class_exists('RBFW_Woocommerce')) {
          * @param string $pickup_date     Pick-up date; picks the Seasonal Pricing season.
          * @return array{items:array,total:float}
          */
-        private function rbfw_prepare_multi_items_from_post( $rbfw_id, $submitted_items, $duration_type, $duration_qty, $pickup_date = '' ) {
+        private function rbfw_prepare_multi_items_from_post( $rbfw_id, $submitted_items, $duration_type, $duration_qty, $pickup_date = '', $total_days = 0 ) {
             $stored_items = get_post_meta( $rbfw_id, 'multiple_items_info', true );
             $stored_items = is_array( $stored_items ) ? $stored_items : array();
             $billing      = $this->rbfw_get_multi_items_billing( $rbfw_id, $duration_type, $duration_qty );
             $price_key    = $billing['price_type'] . '_price';
-            // Season rates (by pick-up date) replace an item's own rate where set —
-            // the same figures the booking form priced with.
+            if ( $total_days <= 0 ) {
+                $total_hours = ( 'hourly' === $duration_type ? $duration_qty : ( 'daily' === $duration_type ? $duration_qty * 24 : ( 'weekly' === $duration_type ? $duration_qty * 24 * 7 : $duration_qty * 24 * 30 ) ) );
+                $total_days  = max( 1, (int) floor( $total_hours / 24 ) );
+            }
+            // MDS (by duration in days) takes precedence over Seasonal Pricing (by pick-up date).
+            $mds_prices    = rbfw_mi_mds_prices( $rbfw_id, $total_days );
             $season_prices = rbfw_mi_seasonal_prices( $rbfw_id, $pickup_date );
             $items        = array();
             $total        = 0;
@@ -1032,7 +1055,9 @@ if (!class_exists('RBFW_Woocommerce')) {
 
                 $unit_price = isset( $stored_item[ $price_key ] ) ? (float) $stored_item[ $price_key ] : 0;
                 $item_name  = isset( $stored_item['item_name'] ) ? (string) $stored_item['item_name'] : '';
-                if ( isset( $season_prices[ $item_name ][ $price_key ] ) ) {
+                if ( isset( $mds_prices[ $item_name ][ $price_key ] ) ) {
+                    $unit_price = $mds_prices[ $item_name ][ $price_key ];
+                } elseif ( isset( $season_prices[ $item_name ][ $price_key ] ) ) {
                     $unit_price = $season_prices[ $item_name ][ $price_key ];
                 }
                 $total     += $unit_price * $quantity * $billing['multiplier'];
@@ -1162,6 +1187,19 @@ if (!class_exists('RBFW_Woocommerce')) {
 
             $sd_input_data_sabitized = RBFW_Function::data_sanitize( wp_unslash( $request_data ) );
             $rbfw_rent_type     = get_post_meta( $rbfw_id, 'rbfw_item_type', true );
+
+            $validated_pickup_point  = isset( $sd_input_data_sabitized['rbfw_pickup_point'] ) ? $sd_input_data_sabitized['rbfw_pickup_point'] : '';
+            $validated_dropoff_point = isset( $sd_input_data_sabitized['rbfw_dropoff_point'] ) ? $sd_input_data_sabitized['rbfw_dropoff_point'] : '';
+            if ( function_exists( 'rbfw_validate_location_point' ) ) {
+                $validated_pickup_point = rbfw_validate_location_point( $rbfw_id, $validated_pickup_point, 'pickup' );
+                if ( is_wp_error( $validated_pickup_point ) ) {
+                    return $validated_pickup_point;
+                }
+                $validated_dropoff_point = rbfw_validate_location_point( $rbfw_id, $validated_dropoff_point, 'dropoff' );
+                if ( is_wp_error( $validated_dropoff_point ) ) {
+                    return $validated_dropoff_point;
+                }
+            }
 
             $_raw = get_post_meta( $rbfw_id, 'rbfw_enable_extra_service_qty', true );
             $rbfw_enable_extra_service_qty = $_raw ?: 'no';
@@ -1518,8 +1556,8 @@ if (!class_exists('RBFW_Woocommerce')) {
 
 
 
-                $rbfw_pickup_point                               = isset( $sd_input_data_sabitized['rbfw_pickup_point'] ) ? $sd_input_data_sabitized['rbfw_pickup_point'] : '';
-                $rbfw_dropoff_point                              = isset( $sd_input_data_sabitized['rbfw_dropoff_point'] ) ? $sd_input_data_sabitized['rbfw_dropoff_point'] : '';
+                $rbfw_pickup_point                               = $validated_pickup_point;
+                $rbfw_dropoff_point                              = $validated_dropoff_point;
                 list( $rbfw_management_info, $rbfw_management_price ) = rbfw_apply_location_charge( $rbfw_id, $rbfw_pickup_point, $rbfw_management_info, $rbfw_management_price );
                 /* Delivery & Collection. Priced server-side from the configured bands —
                    the form only says WHICH legs were asked for and how far away the
@@ -1627,8 +1665,8 @@ if (!class_exists('RBFW_Woocommerce')) {
                 $end_time = $start_date_time->format('H:i:s');
                 $dropoff_datetime = gmdate('Y-m-d H:i', strtotime($end_date . ' ' . $end_time));
 
-                $rbfw_pickup_point         = isset( $sd_input_data_sabitized['rbfw_pickup_point'] ) ? $sd_input_data_sabitized['rbfw_pickup_point'] : '';
-                $rbfw_dropoff_point        = isset( $sd_input_data_sabitized['rbfw_dropoff_point'] ) ? $sd_input_data_sabitized['rbfw_dropoff_point'] : '';
+                $rbfw_pickup_point         = $validated_pickup_point;
+                $rbfw_dropoff_point        = $validated_dropoff_point;
                 $rbfw_duration_md       = isset( $sd_input_data_sabitized['rbfw_duration_md'] ) ? $sd_input_data_sabitized['rbfw_duration_md'] : '';
 
                 try {
@@ -1642,7 +1680,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                 $total_days = $interval->days ? absint( $interval->days ) : 1;
 
                 $submitted_multiple_items = (isset( $sd_input_data_sabitized['multiple_items_info'] ) && is_array( $sd_input_data_sabitized['multiple_items_info'] ) ) ? $sd_input_data_sabitized['multiple_items_info'] : [];
-                $prepared_multiple_items  = $this->rbfw_prepare_multi_items_from_post( $rbfw_id, $submitted_multiple_items, $durationType, $durationQty, $start_date );
+                $prepared_multiple_items  = $this->rbfw_prepare_multi_items_from_post( $rbfw_id, $submitted_multiple_items, $durationType, $durationQty, $start_date, $total_days );
                 $multiple_items_info      = $prepared_multiple_items['items'];
                 $rbfw_multi_item_price    = $prepared_multiple_items['total'];
 
@@ -1758,10 +1796,15 @@ if (!class_exists('RBFW_Woocommerce')) {
                 if ( empty( $start_date ) || empty( $end_date ) || false === strtotime( $start_date ) || false === strtotime( $end_date ) || strtotime( $pickup_datetime ) > strtotime( $dropoff_datetime ) || strtotime( $start_date ) > strtotime( $end_date ) ) {
                     return new WP_Error( 'rbfw_invalid_dates', esc_html__( 'Return date/time cannot be earlier than pickup date/time.', 'booking-and-rental-manager-for-woocommerce' ) );
                 }
-                $rbfw_pickup_point         = isset( $sd_input_data_sabitized['rbfw_pickup_point'] ) ? $sd_input_data_sabitized['rbfw_pickup_point'] : '';
-                $rbfw_dropoff_point        = isset( $sd_input_data_sabitized['rbfw_dropoff_point'] ) ? $sd_input_data_sabitized['rbfw_dropoff_point'] : '';
+                $rbfw_pickup_point         = $validated_pickup_point;
+                $rbfw_dropoff_point        = $validated_dropoff_point;
                 $rbfw_duration_md       = isset( $sd_input_data_sabitized['rbfw_duration_md'] ) ? $sd_input_data_sabitized['rbfw_duration_md'] : '';
-                $rbfw_enable_time_slot     = isset( $sd_input_data_sabitized['rbfw_enable_time_slot'] ) ? $sd_input_data_sabitized['rbfw_enable_time_slot'] : 'off';
+                // Derive time-slot mode from the item's server-side setting so a client
+                // cannot bypass Count Extra Day by sending rbfw_enable_time_slot=yes or
+                // omitting it. Date-only search bookings may still force 'no' on items
+                // that enable a time picker.
+                $posted_time_slot          = isset( $sd_input_data_sabitized['rbfw_enable_time_slot'] ) ? $sd_input_data_sabitized['rbfw_enable_time_slot'] : '';
+                $rbfw_enable_time_slot     = ( 'yes' === $rbfw_enable_time_picker && 'no' !== $posted_time_slot ) ? 'yes' : 'no';
                 $duration_price_info       = rbfw_md_duration_price_calculation( $rbfw_id, $pickup_datetime, $dropoff_datetime, $start_date, $end_date, $start_time, $end_time, $rbfw_enable_time_slot );
 
                 $duration_price_individual = $duration_price_info['duration_price'];
@@ -2500,10 +2543,16 @@ if (!class_exists('RBFW_Woocommerce')) {
                     }
                 }
                 if ( ! empty( $pickup_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), $pickup_location );
+                    $pickup_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $pickup_location, 'pickup' ) : $pickup_location;
+                    if ( ! is_wp_error( $pickup_location ) && '' !== $pickup_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $pickup_location ) ) ) );
+                    }
                 }
                 if ( ! empty( $dropoff_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), $dropoff_location );
+                    $dropoff_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $dropoff_location, 'dropoff' ) : $dropoff_location;
+                    if ( ! is_wp_error( $dropoff_location ) && '' !== $dropoff_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $dropoff_location ) ) ) );
+                    }
                 }
                 if ( ! empty( $variation_info ) ) {
                     $variation_content  = '<table style="border:1px solid #f5f5f5;margin:0;width: 100%;">';
@@ -2538,9 +2587,9 @@ if (!class_exists('RBFW_Woocommerce')) {
                         $rent_content = '<table style="border:1px solid #f5f5f5;margin:0;width: 100%;">';
                         $rent_content .= '<tr>';
                         $rent_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $rent_content .= '<strong>' . $rent_type . '</strong>';
+                        $rent_content .= '<strong>' . esc_html( $rent_type ) . '</strong>';
                         $rent_content .= '<br>';
-                        $rent_content .= '<span>' . $value['short_desc'] . '</span>';
+                        $rent_content .= '<span>' . esc_html( wp_strip_all_tags( $value['short_desc'] ) ) . '</span>';
                         $rent_content .= '</td>';
                         $rent_content .= '<td style="border:1px solid #f5f5f5;">';
                         $rent_content .= '(' . wc_price( $type_price ) . ' x ' . $rbfw_type_info[ $rent_type ] . ') = ' . wc_price( $rbfw_type_info[ $rent_type ] * $type_price );
@@ -2571,7 +2620,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                             $rent_service_content    = '<table style="border:1px solid #f5f5f5;margin:0;width: 100%;">';
                             $rent_service_content    .= '<tr>';
                             $rent_service_content    .= '<td style="border:1px solid #f5f5f5;">';
-                            $rent_service_content    .= '<strong>' . $service_name . '</strong>';
+                            $rent_service_content    .= '<strong>' . esc_html( $service_name ) . '</strong>';
                             $rent_service_content    .= '</td>';
                             $rent_service_content    .= '<td style="border:1px solid #f5f5f5;">';
                             $rent_service_content    .= '(' . wc_price( $service_price ) . ' x ' . $service_qty . ') = ' . wc_price( $total_service_price );
@@ -2593,7 +2642,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                         $refundable = ($value['refundable']=='yes')?'( Refundable )':'( Non refundable )';
                         $fee_management_content .= '<tr>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $fee_management_content .= '<strong>' . $service_label.' '. $refundable . '</strong>';
+                        $fee_management_content .= '<strong>' . esc_html( $service_label ) . ' ' . esc_html( $refundable ) . '</strong>';
                         $fee_management_content .= '</td>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
                         $fee_management_content .=  wc_price($service_price);
@@ -2709,10 +2758,16 @@ if (!class_exists('RBFW_Woocommerce')) {
                     }
                 }
                 if ( ! empty( $pickup_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), $pickup_location );
+                    $pickup_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $pickup_location, 'pickup' ) : $pickup_location;
+                    if ( ! is_wp_error( $pickup_location ) && '' !== $pickup_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $pickup_location ) ) ) );
+                    }
                 }
                 if ( ! empty( $dropoff_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), $dropoff_location );
+                    $dropoff_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $dropoff_location, 'dropoff' ) : $dropoff_location;
+                    if ( ! is_wp_error( $dropoff_location ) && '' !== $dropoff_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $dropoff_location ) ) ) );
+                    }
                 }
 
 
@@ -2844,7 +2899,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                         $refundable = ($value['refundable']=='yes')?'( Refundable )':'( Non refundable )';
                         $fee_management_content .= '<tr>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $fee_management_content .= '<strong>' . $service_label.' '. $refundable . '</strong>';
+                        $fee_management_content .= '<strong>' . esc_html( $service_label ) . ' ' . esc_html( $refundable ) . '</strong>';
                         $fee_management_content .= '</td>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
                         $fee_management_content .=  wc_price($service_price);
@@ -2902,10 +2957,16 @@ if (!class_exists('RBFW_Woocommerce')) {
                 $item->add_meta_data( rbfw_string_return( 'rbfw_text_start_date_and_time', esc_html__( 'Start Date and Time', 'booking-and-rental-manager-for-woocommerce' ) ), $start_datetime );
                 $item->add_meta_data( rbfw_string_return( 'rbfw_text_end_date_and_time', esc_html__( 'End Date and Time', 'booking-and-rental-manager-for-woocommerce' ) ), $end_datetime );
                 if ( ! empty( $pickup_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), $pickup_location );
+                    $pickup_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $pickup_location, 'pickup' ) : $pickup_location;
+                    if ( ! is_wp_error( $pickup_location ) && '' !== $pickup_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_pickup_location', esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $pickup_location ) ) ) );
+                    }
                 }
                 if ( ! empty( $dropoff_location ) ) {
-                    $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), $dropoff_location );
+                    $dropoff_location = function_exists( 'rbfw_validate_location_point' ) ? rbfw_validate_location_point( $rbfw_id, $dropoff_location, 'dropoff' ) : $dropoff_location;
+                    if ( ! is_wp_error( $dropoff_location ) && '' !== $dropoff_location ) {
+                        $item->add_meta_data( rbfw_string_return( 'rbfw_text_dropoff_location', esc_html__( 'Drop-off Location', 'booking-and-rental-manager-for-woocommerce' ) ), esc_html( wp_strip_all_tags( rbfw_get_location_label( $dropoff_location ) ) ) );
+                    }
                 }
                 if ( ! empty( $variation_info ) ) {
                     $variation_content = '';
@@ -2930,9 +2991,9 @@ if (!class_exists('RBFW_Woocommerce')) {
                     $rbfw_service_infos_order .= '<table>';
                     foreach ( $rbfw_service_infos as $key => $item_parent ) {
                         if ( count( $item_parent ) ) {
-                            $rbfw_service_infos_order .= '<tr><th colspan="2" >' . $key . '</th></tr>';
+                            $rbfw_service_infos_order .= '<tr><th colspan="2" >' . esc_html( $key ) . '</th></tr>';
                             foreach ( $item_parent as $key1 => $item_child ) {
-                                $rbfw_service_infos_order .= '<tr><td>' . $item_child['name'] . '</td><td>';
+                                $rbfw_service_infos_order .= '<tr><td>' . esc_html( $item_child['name'] ) . '</td><td>';
                                 if ( $item_child['service_price_type'] == 'day_wise' ) {
                                     $rbfw_service_infos_order .= '(' . wc_price( (float) $item_child['price'] ) . 'x' . $item_child['quantity'] . 'x' . $total_days . '=' . wc_price( (float) $item_child['price'] * (int) $item_child['quantity'] * (int) $total_days ) . ')';
                                 } else {
@@ -2961,7 +3022,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                             $rent_service_content = '<table style="border:1px solid #f5f5f5;margin:0;width: 100%;">';
                             $rent_service_content .= '<tr>';
                             $rent_service_content .= '<td style="border:1px solid #f5f5f5;">';
-                            $rent_service_content .= '<strong>' . $service_name . '</strong>';
+                            $rent_service_content .= '<strong>' . esc_html( $service_name ) . '</strong>';
                             $rent_service_content .= '</td>';
                             $rent_service_content .= '<td style="border:1px solid #f5f5f5;">';
                             $rent_service_content .= '(' . wc_price( $service_price ) . ' x ' . $service_qty . ') = ' . wc_price( $total_service_price );
@@ -2983,7 +3044,7 @@ if (!class_exists('RBFW_Woocommerce')) {
                         $refundable = ($value['refundable']=='yes')?'( Refundable )':'( Non refundable )';
                         $fee_management_content .= '<tr>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $fee_management_content .= '<strong>' . $service_label.' '. $refundable . '</strong>';
+                        $fee_management_content .= '<strong>' . esc_html( $service_label ) . ' ' . esc_html( $refundable ) . '</strong>';
                         $fee_management_content .= '</td>';
                         $fee_management_content .= '<td style="border:1px solid #f5f5f5;">';
                         $fee_management_content .=  wc_price($service_price);
@@ -3054,10 +3115,10 @@ if (!class_exists('RBFW_Woocommerce')) {
                     if ( ! empty( $the_label ) && ! empty( $the_value ) ) {
                         $rbfw_regf_info_content .= '<tr>';
                         $rbfw_regf_info_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $rbfw_regf_info_content .= '<strong>' . $the_label . '</strong>';
+                        $rbfw_regf_info_content .= '<strong>' . esc_html( $the_label ) . '</strong>';
                         $rbfw_regf_info_content .= '</td>';
                         $rbfw_regf_info_content .= '<td style="border:1px solid #f5f5f5;">';
-                        $rbfw_regf_info_content .= $the_value;
+                        $rbfw_regf_info_content .= esc_html( $the_value );
                         $rbfw_regf_info_content .= '</td>';
                         $rbfw_regf_info_content .= '</tr>';
                     }

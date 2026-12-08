@@ -2463,6 +2463,52 @@ function rbfw_timely_available_quantity_updated( $post_id, $start_date, $start_t
 		return array();
 	}
 
+	/**
+	 * Per-item Multi-Day Price Saver (MDS) rates for a Multiple Items rental
+	 * given the booking duration in days.
+	 *
+	 * @param int $post_id    Multiple Items rental.
+	 * @param int $total_days Booking duration in days (minimum 1).
+	 * @return array item_name => [ 'hourly_price' => float, ... ] holding only the
+	 *               rates the matching MDS rule actually sets; [] if no rule matches.
+	 */
+	function rbfw_mi_mds_prices( $post_id, $total_days ) {
+		if ( ! function_exists( 'is_plugin_active' ) || ! is_plugin_active( 'multi-day-price-saver-addon-for-wprently/additional-day-price.php' ) ) {
+			return array();
+		}
+		$rules      = get_post_meta( $post_id, 'rbfw_multiple_items_mds', true );
+		$total_days = max( 1, absint( $total_days ) );
+		if ( empty( $rules ) || ! is_array( $rules ) ) {
+			return array();
+		}
+		foreach ( $rules as $rule ) {
+			if ( empty( $rule['item_prices'] ) || ! is_array( $rule['item_prices'] ) ) {
+				continue;
+			}
+			$start_day = isset( $rule['start_day'] ) ? absint( $rule['start_day'] ) : 0;
+			$end_day   = isset( $rule['end_day'] ) ? absint( $rule['end_day'] ) : 0;
+			if ( $start_day <= 0 || $total_days < $start_day ) {
+				continue;
+			}
+			if ( $end_day > 0 && $total_days > $end_day ) {
+				continue;
+			}
+			$prices = array();
+			foreach ( $rule['item_prices'] as $row ) {
+				if ( empty( $row['item_name'] ) ) {
+					continue;
+				}
+				foreach ( array( 'hourly_price', 'daily_price', 'weekly_price', 'monthly_price' ) as $key ) {
+					if ( isset( $row[ $key ] ) && '' !== trim( (string) $row[ $key ] ) && is_numeric( $row[ $key ] ) ) {
+						$prices[ (string) $row['item_name'] ][ $key ] = (float) $row[ $key ];
+					}
+				}
+			}
+			return $prices;
+		}
+		return array();
+	}
+
 	/****************************************************
 	 * Check Discount Over Days Plugin Active
 	 ****************************************************/
@@ -3842,6 +3888,133 @@ add_action( 'woocommerce_thankyou', 'rbfw_update_order_status' );add_action( 'wo
 			__( 'Only %2$d unit(s) are available at %1$s for the selected dates.', 'booking-and-rental-manager-for-woocommerce' ),
 			$name,
 			$remaining
+		);
+	}
+
+	if ( ! function_exists( 'rbfw_get_location_label' ) ) {
+		/**
+		 * Display name for a stored pickup / drop-off location value.
+		 *
+		 * Both item editors save the location term's slug ("east-bridgford"), and
+		 * that slug is what bookings carry. Older items may still hold the term
+		 * name. Returns the rbfw_item_location term name when the value matches a
+		 * term by slug or by name; otherwise a readable form of a slug-shaped value,
+		 * or the stored text unchanged.
+		 *
+		 * @param mixed $value Stored location value.
+		 * @return string Plain text — escape on output.
+		 */
+		function rbfw_get_location_label( $value ) {
+			$value = is_scalar( $value ) ? trim( (string) $value ) : '';
+			if ( '' === $value ) {
+				return '';
+			}
+
+			$term = get_term_by( 'slug', $value, 'rbfw_item_location' );
+			if ( ! $term || is_wp_error( $term ) ) {
+				$term = get_term_by( 'name', $value, 'rbfw_item_location' );
+			}
+			if ( $term && ! is_wp_error( $term ) ) {
+				return (string) $term->name;
+			}
+
+			// Deleted term: keep a slug readable, leave free text as it was saved.
+			return sanitize_title( $value ) === $value ? ucwords( str_replace( '-', ' ', $value ) ) : $value;
+		}
+	}
+
+	/**
+	 * Return the configured pickup or drop-off location values for a rental item.
+	 *
+	 * @param int    $rbfw_id Rental item ID.
+	 * @param string $type    'pickup' or 'dropoff'.
+	 * @return string[]
+	 */
+	function rbfw_get_allowed_location_points( $rbfw_id, $type = 'pickup' ) {
+		$rbfw_id = absint( $rbfw_id );
+		if ( ! $rbfw_id ) {
+			return array();
+		}
+
+		$rent_type = get_post_meta( $rbfw_id, 'rbfw_item_type', true );
+
+		if ( 'pickup' === $type ) {
+			$loc_inv = function_exists( 'rbfw_get_location_inventory' ) ? rbfw_get_location_inventory( $rbfw_id ) : array();
+			if ( ! empty( $loc_inv ) && is_array( $loc_inv ) ) {
+				return array_values( array_filter( array_map( 'strval', array_keys( $loc_inv ) ), 'strlen' ) );
+			}
+
+			if ( 'yes' !== get_post_meta( $rbfw_id, 'rbfw_enable_pick_point', true ) || in_array( $rent_type, array( 'appointment', 'resort' ), true ) ) {
+				return array();
+			}
+
+			$raw = get_post_meta( $rbfw_id, 'rbfw_pickup_data', true );
+			$raw = $raw ? rbfw_safe_unserialize( $raw ) : array();
+			if ( ! is_array( $raw ) ) {
+				return array();
+			}
+			$out = array();
+			foreach ( $raw as $row ) {
+				if ( is_array( $row ) && isset( $row['loc_pickup_name'] ) && is_scalar( $row['loc_pickup_name'] ) ) {
+					$name = trim( (string) $row['loc_pickup_name'] );
+					if ( '' !== $name ) {
+						$out[] = $name;
+					}
+				}
+			}
+			return $out;
+		}
+
+		if ( 'yes' !== get_post_meta( $rbfw_id, 'rbfw_enable_pick_point', true ) || in_array( $rent_type, array( 'appointment', 'resort' ), true ) ) {
+			return array();
+		}
+
+		$raw = get_post_meta( $rbfw_id, 'rbfw_dropoff_data', true );
+		$raw = $raw ? rbfw_safe_unserialize( $raw ) : array();
+		if ( ! is_array( $raw ) ) {
+			return array();
+		}
+		$out = array();
+		foreach ( $raw as $row ) {
+			if ( is_array( $row ) && isset( $row['loc_dropoff_name'] ) && is_scalar( $row['loc_dropoff_name'] ) ) {
+				$name = trim( (string) $row['loc_dropoff_name'] );
+				if ( '' !== $name ) {
+					$out[] = $name;
+				}
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Validate a submitted pickup or drop-off location against the item's configured locations.
+	 *
+	 * Empty values are returned as '' (Location Inventory enforces required pickup separately).
+	 * Any non-empty value not present in the item's configured locations is rejected with WP_Error.
+	 *
+	 * @param int    $rbfw_id Rental item ID.
+	 * @param mixed  $value   Submitted location value.
+	 * @param string $type    'pickup' or 'dropoff'.
+	 * @return string|WP_Error Canonical configured location string, '' if empty, or WP_Error.
+	 */
+	function rbfw_validate_location_point( $rbfw_id, $value, $type = 'pickup' ) {
+		$value = is_scalar( $value ) ? trim( (string) $value ) : '';
+		if ( '' === $value ) {
+			return '';
+		}
+
+		$allowed = rbfw_get_allowed_location_points( $rbfw_id, $type );
+		foreach ( $allowed as $candidate ) {
+			if ( $candidate === $value || RBFW_Function::data_sanitize( $candidate ) === $value ) {
+				return $candidate;
+			}
+		}
+
+		return new WP_Error(
+			'pickup' === $type ? 'rbfw_invalid_pickup_point' : 'rbfw_invalid_dropoff_point',
+			'pickup' === $type
+				? __( 'Selected pickup location is not valid for this item.', 'booking-and-rental-manager-for-woocommerce' )
+				: __( 'Selected drop-off location is not valid for this item.', 'booking-and-rental-manager-for-woocommerce' )
 		);
 	}
 
@@ -5831,6 +6004,16 @@ function rbfw_build_categories_meta_clause( $category_names ) {
 		} elseif ( $dropdown_for === 'location' ) {
 			$title        = esc_html__( 'Pickup Location', 'booking-and-rental-manager-for-woocommerce' );
 			$category_arr = get_rbfw_pickup_data_wp_query();
+			// Items store the location slug, so the option values read like
+			// "East-bridgford". Show the location's real name; the submitted value
+			// is left alone so the search keeps matching.
+			$terms = get_terms( array( 'taxonomy' => 'rbfw_item_location', 'hide_empty' => false ) );
+			if ( ! is_wp_error( $terms ) ) {
+				foreach ( $terms as $rbfw_term ) {
+					$term_map[ strtolower( $rbfw_term->slug ) ] = $rbfw_term->name;
+					$term_map[ strtolower( $rbfw_term->name ) ] = $rbfw_term->name;
+				}
+			}
 		} else {
 			$title        = '';
 			$category_arr = [];
