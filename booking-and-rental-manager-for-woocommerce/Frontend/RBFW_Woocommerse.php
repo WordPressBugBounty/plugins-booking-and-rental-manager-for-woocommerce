@@ -935,21 +935,29 @@ if (!class_exists('RBFW_Woocommerce')) {
             return $quantity;
         }
 
+        /**
+         * Refusal for a Multiple Items duration type the item does not offer.
+         *
+         * Only the types switched on for the item are offered by the booking form; a
+         * switched-off type has no rate, so it is refused rather than priced.
+         *
+         * @param int    $rbfw_id       Multiple Items rental id.
+         * @param string $duration_type Posted duration type.
+         * @return WP_Error|null
+         */
+        private function rbfw_multi_items_duration_error( $rbfw_id, $duration_type ) {
+            if ( in_array( $duration_type, rbfw_mi_enabled_pricing_types( $rbfw_id ), true ) ) {
+                return null;
+            }
+
+            return new WP_Error( 'rbfw_invalid_duration_type', esc_html__( 'This rental period is not available for this item. Please reload the page and choose a rental period again.', 'booking-and-rental-manager-for-woocommerce' ) );
+        }
+
         private function rbfw_get_multi_items_billing( $rbfw_id, $duration_type, $duration_qty ) {
             $duration_qty = max( 1, absint( $duration_qty ) );
-            $pricing_types = get_post_meta( $rbfw_id, 'pricing_types', true );
-            $pricing_types = is_array( $pricing_types ) ? $pricing_types : array();
-            $allowed_types = array( 'hourly', 'daily', 'weekly', 'monthly' );
-
-            if ( ! in_array( $duration_type, $allowed_types, true ) || ( isset( $pricing_types[ $duration_type ] ) && 'on' !== $pricing_types[ $duration_type ] ) ) {
-                $duration_type = 'daily';
-
-                foreach ( $allowed_types as $allowed_type ) {
-                    if ( isset( $pricing_types[ $allowed_type ] ) && 'on' === $pricing_types[ $allowed_type ] ) {
-                        $duration_type = $allowed_type;
-                        break;
-                    }
-                }
+            $duration_error = $this->rbfw_multi_items_duration_error( $rbfw_id, $duration_type );
+            if ( $duration_error ) {
+                return $duration_error;
             }
 
             $billing      = array(
@@ -1018,6 +1026,9 @@ if (!class_exists('RBFW_Woocommerce')) {
             $stored_items = get_post_meta( $rbfw_id, 'multiple_items_info', true );
             $stored_items = is_array( $stored_items ) ? $stored_items : array();
             $billing      = $this->rbfw_get_multi_items_billing( $rbfw_id, $duration_type, $duration_qty );
+            if ( is_wp_error( $billing ) ) {
+                return $billing;
+            }
             $price_key    = $billing['price_type'] . '_price';
             if ( $total_days <= 0 ) {
                 $total_hours = ( 'hourly' === $duration_type ? $duration_qty : ( 'daily' === $duration_type ? $duration_qty * 24 : ( 'weekly' === $duration_type ? $duration_qty * 24 * 7 : $duration_qty * 24 * 30 ) ) );
@@ -1059,6 +1070,19 @@ if (!class_exists('RBFW_Woocommerce')) {
                     $unit_price = $mds_prices[ $item_name ][ $price_key ];
                 } elseif ( isset( $season_prices[ $item_name ][ $price_key ] ) ) {
                     $unit_price = $season_prices[ $item_name ][ $price_key ];
+                }
+                /* A chosen item with no rate for the billed period (left blank, or 0) is
+                   not bookable for that period; pricing it at 0.00 handed it out free. */
+                $unit_price = (float) $unit_price;
+                if ( $unit_price <= 0 && ! apply_filters( 'rbfw_mi_allow_free_item', false, $rbfw_id, $stored_item, $billing['price_type'] ) ) {
+                    return new WP_Error(
+                        'rbfw_unpriced_rental',
+                        sprintf(
+                            /* translators: %s: item name */
+                            esc_html__( '"%s" is not available for the selected rental period. Please choose another period or remove it.', 'booking-and-rental-manager-for-woocommerce' ),
+                            esc_html( $item_name )
+                        )
+                    );
                 }
                 $total     += $unit_price * $quantity * $billing['multiplier'];
                 $items[]    = array(
@@ -1593,11 +1617,12 @@ if (!class_exists('RBFW_Woocommerce')) {
                             if ( $chosen_qty <= 0 ) {
                                 continue;
                             }
-                            /* Priced against the rent types actually booked ($rbfw_type_info
-                               is rent_type => qty), so a value charging per full day bills
-                               per full day. Values with no per-duration price fall back to
-                               the single flat surcharge, unchanged. */
-                            $unit_price                = rbfw_calc_variation_surcharge( $rbfw_id, $level_two_name, $rbfw_type_info );
+                            /* Priced against the rent types actually booked (normalised to
+                               per-unit duration weights so multi-unit bookings are never
+                               multiplied by item quantity twice). Values with no per-duration
+                               price fall back to the single flat surcharge, unchanged. */
+                            $rbfw_sd_var_units         = function_exists( 'rbfw_sd_variation_duration_units' ) ? rbfw_sd_variation_duration_units( $rbfw_type_info ) : $rbfw_type_info;
+                            $unit_price                = rbfw_calc_variation_surcharge( $rbfw_id, $level_two_name, $rbfw_sd_var_units );
                             $variation_info[ $i ]      = array(
                                 'field_id'    => $field_id,
                                 'field_label' => $field_label,
@@ -1650,8 +1675,9 @@ if (!class_exists('RBFW_Woocommerce')) {
                 $pickup_datetime           = gmdate( 'Y-m-d H:i', strtotime( $start_date . ' ' . $start_time ) );
                 $durationType = isset( $sd_input_data_sabitized['durationType'] ) ? sanitize_text_field( $sd_input_data_sabitized['durationType'] ) : '';
                 $durationQty  = isset( $sd_input_data_sabitized['durationQty'] ) ? max( 1, absint( $sd_input_data_sabitized['durationQty'] ) ) : 1;
-                if ( ! in_array( $durationType, array( 'hourly', 'daily', 'weekly', 'monthly' ), true ) ) {
-                    $durationType = 'daily';
+                $duration_error = $this->rbfw_multi_items_duration_error( $rbfw_id, $durationType );
+                if ( $duration_error ) {
+                    return $duration_error;
                 }
                 try {
                     $start_date_time = new DateTime($start_date.' '.$start_time);
@@ -1681,6 +1707,9 @@ if (!class_exists('RBFW_Woocommerce')) {
 
                 $submitted_multiple_items = (isset( $sd_input_data_sabitized['multiple_items_info'] ) && is_array( $sd_input_data_sabitized['multiple_items_info'] ) ) ? $sd_input_data_sabitized['multiple_items_info'] : [];
                 $prepared_multiple_items  = $this->rbfw_prepare_multi_items_from_post( $rbfw_id, $submitted_multiple_items, $durationType, $durationQty, $start_date, $total_days );
+                if ( is_wp_error( $prepared_multiple_items ) ) {
+                    return $prepared_multiple_items;
+                }
                 $multiple_items_info      = $prepared_multiple_items['items'];
                 $rbfw_multi_item_price    = $prepared_multiple_items['total'];
 
@@ -2482,12 +2511,15 @@ if (!class_exists('RBFW_Woocommerce')) {
                     $rent_types = array();
                 endif;
                 $rbfw_service_info       = $values['rbfw_service_info'] ? $values['rbfw_service_info'] : [];
-                $rbfw_extra_service_data = get_post_meta( $rbfw_id, 'rbfw_extra_service_data', true ) ? get_post_meta( $rbfw_id, 'rbfw_extra_service_data', true ) : array();
-                if ( ! empty( $rbfw_extra_service_data ) ):
-                    $extra_services = array_column( $rbfw_extra_service_data, 'service_price', 'service_name' );
-                else:
-                    $extra_services = array();
-                endif;
+                $extra_services          = function_exists( 'rbfw_get_sd_extra_service_prices_map' )
+                    ? rbfw_get_sd_extra_service_prices_map( $rbfw_id, $rbfw_type_info )
+                    : array();
+                if ( empty( $extra_services ) ) {
+                    $rbfw_extra_service_data = get_post_meta( $rbfw_id, 'rbfw_extra_service_data', true ) ? get_post_meta( $rbfw_id, 'rbfw_extra_service_data', true ) : array();
+                    if ( ! empty( $rbfw_extra_service_data ) ) {
+                        $extra_services = array_column( $rbfw_extra_service_data, 'service_price', 'service_name' );
+                    }
+                }
                 $rbfw_bikecarsd_duration_price = $values['rbfw_bikecarsd_duration_price'] ? $values['rbfw_bikecarsd_duration_price'] : '';
                 $rbfw_bikecarsd_service_price  = $values['rbfw_bikecarsd_service_price'] ? $values['rbfw_bikecarsd_service_price'] : '';
                 if ( rbfw_booking_has_time( $rbfw_start_time ) ) {
